@@ -14,30 +14,19 @@ namespace Hitbloq.Other
 {
 	internal class SpriteLoader
 	{
-		private static readonly YieldInstruction LoadWait = new WaitForEndOfFrame();
 		private static readonly ConcurrentDictionary<string, Sprite> CachedSprites = new ConcurrentDictionary<string, Sprite>();
 		private static readonly ConcurrentDictionary<string, Task<Sprite>> InFlightSprites = new ConcurrentDictionary<string, Task<Sprite>>();
 		private readonly PluginMetadata _pluginMetadata;
 		private readonly object _queueLock;
 		private readonly IHttpService _siraHttpService;
-		private readonly Queue<Action> _spriteQueue;
-#if !HITBLOQ_BS_1_29_1
-		private readonly ICoroutineStarter _coroutineStarter;
-#endif
-		private bool _coroutineRunning;
+		private readonly Queue<QueuedSprite> _spriteQueue;
+		private bool _queueRunning;
 
-#if HITBLOQ_BS_1_29_1
 		public SpriteLoader(UBinder<Plugin, PluginMetadata> pluginMetadata, IHttpService siraHttpService)
-#else
-		public SpriteLoader(UBinder<Plugin, PluginMetadata> pluginMetadata, IHttpService siraHttpService, ICoroutineStarter coroutineStarter)
-#endif
 		{
 			_pluginMetadata = pluginMetadata.Value;
 			_siraHttpService = siraHttpService;
-#if !HITBLOQ_BS_1_29_1
-			_coroutineStarter = coroutineStarter;
-#endif
-			_spriteQueue = new Queue<Action>();
+			_spriteQueue = new Queue<QueuedSprite>();
 			_queueLock = new object();
 		}
 
@@ -84,8 +73,9 @@ namespace Hitbloq.Other
 				var sprite = await spriteTask.ConfigureAwait(false);
 				await InvokeCompletionAsync(onCompletion, sprite, cancellationToken).ConfigureAwait(false);
 			}
-			catch (Exception)
+			catch (Exception e)
 			{
+				Plugin.Log.Warn($"Failed to download sprite {spriteURL}: {e.Message}");
 				await InvokeCompletionAsync(onCompletion, BeatSaberMarkupLanguage.Utilities.ImageResources.BlankSprite, cancellationToken).ConfigureAwait(false);
 			}
 		}
@@ -102,6 +92,7 @@ namespace Hitbloq.Other
 				var webResponse = await _siraHttpService.GetAsync(spriteURL, cancellationToken: CancellationToken.None).ConfigureAwait(false);
 				if (!webResponse.Successful)
 				{
+					Plugin.Log.Warn($"Failed to download sprite {spriteURL}: HTTP {webResponse.Code}");
 					return BeatSaberMarkupLanguage.Utilities.ImageResources.BlankSprite;
 				}
 
@@ -145,89 +136,81 @@ namespace Hitbloq.Other
 			}
 
 			var taskCompletionSource = new TaskCompletionSource<Sprite>();
-			var shouldStartCoroutine = false;
+			var shouldStartProcessing = false;
 			lock (_queueLock)
 			{
-				_spriteQueue.Enqueue(async () =>
+				_spriteQueue.Enqueue(new QueuedSprite(key, imageBytes, taskCompletionSource));
+				if (!_queueRunning)
 				{
-					try
-					{
-#if HITBLOQ_BS_1_29_1
-						var sprite = BeatSaberMarkupLanguage.Utilities.LoadSpriteRaw(imageBytes);
-#else
-						var sprite = await BeatSaberMarkupLanguage.Utilities.LoadSpriteAsync(imageBytes);
-#endif
-						sprite.texture.wrapMode = TextureWrapMode.Clamp;
-						CachedSprites.TryAdd(key, sprite);
-						taskCompletionSource.TrySetResult(sprite);
-					}
-					catch (Exception)
-					{
-						taskCompletionSource.TrySetResult(BeatSaberMarkupLanguage.Utilities.ImageResources.BlankSprite);
-					}
-				});
-
-				if (!_coroutineRunning)
-				{
-					_coroutineRunning = true;
-					shouldStartCoroutine = true;
+					_queueRunning = true;
+					shouldStartProcessing = true;
 				}
 			}
 
-			if (shouldStartCoroutine)
+			if (shouldStartProcessing)
 			{
-#if HITBLOQ_BS_1_29_1
-				_ = UnityMainThreadTaskScheduler.Factory.StartNew(ProcessSpriteQueue);
-#else
-				_coroutineStarter.StartCoroutine(SpriteLoadCoroutine());
-#endif
+				// Runs on Unity's main thread through BSIPA's scheduler instead of the game's ICoroutineStarter.
+				// A coroutine that never started left the running flag stuck and hung every later image load.
+				_ = UnityMainThreadTaskScheduler.Factory.StartNew(ProcessSpriteQueueAsync).Unwrap();
 			}
 
 			return taskCompletionSource.Task;
 		}
 
-#if HITBLOQ_BS_1_29_1
-		private void ProcessSpriteQueue()
+		private async Task ProcessSpriteQueueAsync()
 		{
 			while (true)
 			{
-				Action? loader = null;
+				QueuedSprite queuedSprite;
 				lock (_queueLock)
 				{
 					if (_spriteQueue.Count == 0)
 					{
-						_coroutineRunning = false;
+						_queueRunning = false;
 						return;
 					}
 
-					loader = _spriteQueue.Dequeue();
+					queuedSprite = _spriteQueue.Dequeue();
 				}
 
-				loader?.Invoke();
-			}
-		}
-#else
-		private IEnumerator<YieldInstruction> SpriteLoadCoroutine()
-		{
-			while (true)
-			{
-				yield return LoadWait;
-
-				Action? loader = null;
-				lock (_queueLock)
+				try
 				{
-					if (_spriteQueue.Count == 0)
+					if (CachedSprites.TryGetValue(queuedSprite.Key, out var cachedSprite))
 					{
-						_coroutineRunning = false;
-						yield break;
+						queuedSprite.Completion.TrySetResult(cachedSprite);
+						continue;
 					}
 
-					loader = _spriteQueue.Dequeue();
+#if HITBLOQ_BS_1_29_1
+					var sprite = BeatSaberMarkupLanguage.Utilities.LoadSpriteRaw(queuedSprite.ImageBytes);
+					await Task.Yield();
+#else
+					var sprite = await BeatSaberMarkupLanguage.Utilities.LoadSpriteAsync(queuedSprite.ImageBytes);
+#endif
+					sprite.texture.wrapMode = TextureWrapMode.Clamp;
+					CachedSprites.TryAdd(queuedSprite.Key, sprite);
+					queuedSprite.Completion.TrySetResult(sprite);
 				}
-
-				_ = UnityMainThreadTaskScheduler.Factory.StartNew(() => loader?.Invoke());
+				catch (Exception e)
+				{
+					Plugin.Log.Warn($"Failed to load sprite {queuedSprite.Key}: {e.Message}");
+					queuedSprite.Completion.TrySetResult(BeatSaberMarkupLanguage.Utilities.ImageResources.BlankSprite);
+				}
 			}
 		}
-#endif
+
+		private readonly struct QueuedSprite
+		{
+			public readonly string Key;
+			public readonly byte[] ImageBytes;
+			public readonly TaskCompletionSource<Sprite> Completion;
+
+			public QueuedSprite(string key, byte[] imageBytes, TaskCompletionSource<Sprite> completion)
+			{
+				Key = key;
+				ImageBytes = imageBytes;
+				Completion = completion;
+			}
+		}
 	}
 }
