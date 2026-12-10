@@ -3,9 +3,9 @@
   "id": "Hitbloq",
   "name": "Hitbloq",
   "author": "PauseChampions & DaFluffyPotato",
-  "version": "1.5.5",
+  "version": "1.5.5+modpack.1",
   "description": "Hitbloq offers a unique competitive experience for Beat Saber through its use of map pools and the relative ranking algorithm.",
-  "gameVersion": "1.46.0",
+  "gameVersion": "1.47.0",
   "icon": "Hitbloq.Images.Logo.png",
   "dependsOn": {
     "BSIPA": "^4.3.5",
