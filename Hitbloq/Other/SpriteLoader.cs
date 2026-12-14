@@ -84,8 +84,9 @@ namespace Hitbloq.Other
 				var sprite = await spriteTask.ConfigureAwait(false);
 				await InvokeCompletionAsync(onCompletion, sprite, cancellationToken).ConfigureAwait(false);
 			}
-			catch (Exception)
+			catch (Exception e)
 			{
+				Plugin.Log.Warn($"Failed to download sprite {spriteURL}: {e.Message}");
 				await InvokeCompletionAsync(onCompletion, BeatSaberMarkupLanguage.Utilities.ImageResources.BlankSprite, cancellationToken).ConfigureAwait(false);
 			}
 		}
@@ -102,6 +103,7 @@ namespace Hitbloq.Other
 				var webResponse = await _siraHttpService.GetAsync(spriteURL, cancellationToken: CancellationToken.None).ConfigureAwait(false);
 				if (!webResponse.Successful)
 				{
+					Plugin.Log.Warn($"Failed to download sprite {spriteURL}: HTTP {webResponse.Code}");
 					return BeatSaberMarkupLanguage.Utilities.ImageResources.BlankSprite;
 				}
 
