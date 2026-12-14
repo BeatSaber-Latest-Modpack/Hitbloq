@@ -12,6 +12,7 @@
     "BeatSaberMarkupLanguage": "^1.12.4",
     "SiraUtil": "^3.1.14",
     "LeaderboardCore": "^1.7.0",
+    "BS Utils": "^1.14.4",
     "SongCore": "^3.14.15"
   },
   "loadAfter": [
